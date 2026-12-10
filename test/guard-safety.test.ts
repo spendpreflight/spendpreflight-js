@@ -35,3 +35,37 @@ it("enforces deadlines even when a custom fetch ignores abort and keeps unknown 
  const c=client();guard(c.c,{remote:{fetch:(()=>new Promise(()=>{})) as any,timeoutMs:10}});expect(await c.run()).toMatchObject({abort:true});
  const unknown=client();guard(unknown.c,{remote:false,rules:{usdcOnly:false},onHold:()=>true});expect(await unknown.run(ctx({...req,asset:'unknown'}))).toMatchObject({abort:true});
 });
+
+it("reserves the V1 signed maximum and rejects a decoy before approval or reservation",async()=>{
+ const c=client(),onHold=vi.fn(async()=>true);
+ guard(c.c,{remote:false,rules:{dailyCapUsd:.01},onHold});
+ const {amount,...base}=req;
+ const run=(fields:object)=>c.run({paymentRequired:{x402Version:1},selectedRequirements:{...base,...fields}} as any);
+ expect(await run({amount:"1",maxAmountRequired:amount})).toMatchObject({abort:true});
+ expect(await run({maxAmountRequired:amount})).toBeUndefined();
+ expect(await run({maxAmountRequired:"1"})).toMatchObject({abort:true,reason:expect.stringContaining("daily cap")});
+ expect(onHold).not.toHaveBeenCalled();
+});
+it("aborts if the signed amount changes while approval is pending",async()=>{
+ const c=client(),selected={...req};
+ guard(c.c,{remote:false,onDecision:()=>{selected.amount="5000000";}});
+ expect(await c.run(ctx(selected))).toMatchObject({abort:true});
+});
+
+it("uses the V2 signed amount and blocks conflicts even without version context",()=>{
+ const pair={...req,amount:"5000000",maxAmountRequired:"1"};
+ for(const version of [2,undefined]){
+  const v=evaluateLocal(pair,null,{},0,version);
+  expect(v.decision).toBe("block");
+  expect(v.amountUsd).toBe(5);
+  expect(v.reasons.join(" ")).toContain("disagree");
+ }
+ expect(evaluateLocal({...req,maxAmountRequired:req.amount},null,{},0,1).decision).toBe("allow");
+ expect(evaluateLocal({...req,maxAmountRequired:req.amount},null,{},0,2).decision).toBe("allow");
+});
+it("rejects malformed secondary fields, absent V2 amount and unknown versions",()=>{
+ for(const maxAmountRequired of ["01","1e4","-1","1.0","9".repeat(79),null,10000])
+  expect(evaluateLocal({...req,maxAmountRequired} as any,null,{},0,2).decision).toBe("block");
+ expect(evaluateLocal({...req,amount:undefined,maxAmountRequired:"1"},null,{},0,2).decision).toBe("block");
+ expect(evaluateLocal(req,null,{},0,3).decision).toBe("block");
+});

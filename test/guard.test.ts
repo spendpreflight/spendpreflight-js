@@ -81,3 +81,72 @@ describe("guard on a real x402Client", () => {
     await expect(c2.createPaymentPayload(pr("10000") as any)).resolves.toBeTruthy();
   });
 });
+
+// V1 clients sign maxAmountRequired. A one-unit `amount` beside it must not set the price.
+const v1Req = (maxAmountRequired: string, amount?: string) => ({
+  scheme: "exact",
+  network: "eip155:8453",
+  maxAmountRequired,
+  ...(amount !== undefined ? { amount } : {}),
+  asset: USDC,
+  payTo: PAYEE,
+  resource: "https://api.data.example/x",
+  description: "",
+  mimeType: "application/json",
+  maxTimeoutSeconds: 60,
+  extra: { name: "USD Coin", version: "2" },
+});
+
+describe("Ryan v1 amount bypass", () => {
+  it("does not let amount 1 hide a maxAmountRequired above the hold threshold", () => {
+    const v = evaluateLocal(v1Req("500000", "1"), "https://api.data.example/x", {}, 0, 1);
+    expect(v.decision).not.toBe("allow");
+    expect(v.amountUsd).toBeCloseTo(0.5);
+  });
+  it("does not let amount 1 hide a maxAmountRequired above the per-payment block", () => {
+    const v = evaluateLocal(v1Req("5000000", "1"), null, {}, 0, 1);
+    expect(v.decision).toBe("block");
+    expect(v.amountUsd).toBeCloseTo(5);
+    expect(v.reasons.join(" ")).toMatch(/exceeds max/);
+  });
+  it("does not let amount 1 hide a maxAmountRequired that breaks the daily cap", () => {
+    const v = evaluateLocal(v1Req("100000", "1"), null, {}, 24.95, 1);
+    expect(v.decision).toBe("block");
+    expect(v.amountUsd).toBeCloseTo(0.1);
+    expect(v.reasons.join(" ")).toMatch(/daily cap/);
+  });
+  it("fails closed when amount and maxAmountRequired disagree under the caps", () => {
+    const v = evaluateLocal(v1Req("2", "1"), null, {}, 0, 1);
+    expect(v.decision).toBe("block");
+    expect(v.reasons.join(" ")).toMatch(/disagree/);
+  });
+  it("fails closed when the v1 signed amount is missing", () => {
+    const { maxAmountRequired: _ignored, ...decoy } = v1Req("10000", "10000");
+    const v = evaluateLocal(decoy, null, {}, 0, 1);
+    expect(v.decision).toBe("block");
+    expect(v.reasons.join(" ")).toMatch(/missing/);
+  });
+  it("aborts Ryan's v1 offer before anything is signed", async () => {
+    const createPaymentPayload = vi.fn(async () => ({ x402Version: 1, scheme: "exact", network: "eip155:8453", payload: {} }));
+    const raw = x402Client.fromConfig({
+      schemes: [{ network: "eip155:8453", x402Version: 1, client: { scheme: "exact", createPaymentPayload } as any }],
+      spendControls: false,
+    });
+    const c = guard(raw, { remote: false });
+    await expect(c.createPaymentPayload({ x402Version: 1, accepts: [v1Req("5000000", "1")] } as any)).rejects.toThrow(/spendpreflight block/);
+    expect(createPaymentPayload).not.toHaveBeenCalled();
+  });
+});
+
+describe("normal offers", () => {
+  it("allows a normal v1 offer priced at maxAmountRequired", () => {
+    const v = evaluateLocal(v1Req("10000"), "https://api.data.example/x", {}, 0, 1);
+    expect(v.decision).toBe("allow");
+    expect(v.amountUsd).toBeCloseTo(0.01);
+  });
+  it("allows a normal v2 offer priced at amount", () => {
+    const v = evaluateLocal(pr("10000").accepts[0], "https://a.example", {}, 0, 2);
+    expect(v.decision).toBe("allow");
+    expect(v.amountUsd).toBeCloseTo(0.01);
+  });
+});

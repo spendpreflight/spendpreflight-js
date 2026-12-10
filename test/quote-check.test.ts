@@ -26,3 +26,19 @@ it('bounds the response and deadline even when a caller-supplied fetch ignores a
  expect(await createQuoteCheckHook({fetch:async()=>new Response('x'.repeat(65537))})(ctx)).toMatchObject({abort:true});
  await expect(quoteCheck(input,{fetch:()=>new Promise(()=>{}),timeoutMs:5})).rejects.toThrow('deadline');
 });
+
+it('checks only the signed V1 price and never requests a comparison for ambiguous offers',async()=>{
+ const fetch=vi.fn(async()=>Response.json(response()));
+ const hook=createQuoteCheckHook({fetch});
+ const {amount,...base}=ctx.selectedRequirements;
+ const run=(x402Version:number,fields:object)=>hook({paymentRequired:{...ctx.paymentRequired,x402Version},selectedRequirements:{...base,...fields}});
+ for(const version of [1,2]){
+   expect(await run(version,{amount,maxAmountRequired:'1'})).toMatchObject({abort:true});
+   expect(await run(version,version===1?{amount}:{maxAmountRequired:amount})).toMatchObject({abort:true});
+   expect(await run(version,{amount,maxAmountRequired:'1e4'})).toMatchObject({abort:true});
+ }
+ expect(fetch).not.toHaveBeenCalled();
+ expect(await run(1,{maxAmountRequired:amount})).toBeUndefined();
+ expect(fetch).toHaveBeenCalledOnce();
+ expect((fetch.mock.calls[0] as any)[0].searchParams.get('amount')).toBe(amount);
+});
