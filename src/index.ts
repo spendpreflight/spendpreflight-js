@@ -136,12 +136,34 @@ function validRules(r: Required<Rules>, spent: number): boolean {
 }
 const budgetAtomic = (usd: number) => BigInt(Math.floor(usd*1e6));
 
+// Keep the SDK's existing canonical decimal and safe-integer bounds on both fields.
+function readAtomic(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(value)) return null;
+  return BigInt(value) <= BigInt(Number.MAX_SAFE_INTEGER) ? value : null;
+}
+
+/** V1 signs maxAmountRequired, V2 signs amount. Never approve conflicting fields. */
+function payableAtomic(req: { amount?: unknown; maxAmountRequired?: unknown }, version?: number) {
+  const amount = readAtomic(req.amount);
+  const max = readAtomic(req.maxAmountRequired);
+  if (amount === null || max === null || (version !== undefined && version !== 1 && version !== 2))
+    return { atomic: null, error: "invalid atomic payment amount or version" };
+  const disagree = amount !== undefined && max !== undefined && amount !== max;
+  // Unversioned local callers can supply either field. Show the larger on conflict.
+  const atomic = version === 1 ? max : version === 2 ? amount :
+    disagree && BigInt(max) > BigInt(amount) ? max : amount ?? max;
+  if (atomic === undefined) return { atomic: null, error: "signed amount is missing" };
+  return { atomic, error: disagree ? "amount and maxAmountRequired disagree" : null };
+}
+
 /** Pure local evaluation of one selected payment requirement. */
 export function evaluateLocal(
   req: { scheme?: string; network?: string; asset?: string; amount?: string; maxAmountRequired?: string; payTo?: string; resource?: string },
   resourceUrl: string | null,
   rules: Rules = {},
   spentTodayUsd = 0,
+  x402Version?: number,
 ): Verdict {
   const r = { ...DEFAULT_RULES, ...rules };
   const reasons: string[] = [];
@@ -151,15 +173,14 @@ export function evaluateLocal(
   const network = String(req.network ?? "");
   const asset = String(req.asset ?? "");
   const payTo = String(req.payTo ?? "");
-  const atomic = req.amount ?? req.maxAmountRequired;
-  const validAtomic = typeof atomic === "string" && /^(0|[1-9][0-9]{0,77})$/.test(atomic) && BigInt(atomic) <= BigInt(Number.MAX_SAFE_INTEGER);
+  const { atomic, error } = payableAtomic(req, x402Version);
   const dec = knownUsdc(network,asset) ? 6 : undefined;
-  const amountUsd = validAtomic && dec !== undefined ? Number(atomic) / 1e6 : null;
+  const amountUsd = atomic !== null && dec !== undefined ? Number(atomic) / 1e6 : null;
   const resource = resourceUrl ?? req.resource ?? null;
   const host = hostOf(resource);
 
   if (!validRules(r,spentTodayUsd)) return { decision:"block",reasons:["block: invalid spending rules or spend counter"],amountUsd,payTo,network,resource };
-  if (!validAtomic) f("block","invalid atomic payment amount");
+  if (error) f("block", error);
   if (req.scheme !== undefined && req.scheme !== "exact") f("block","unsupported payment scheme");
   if (chain(network).startsWith("eip155:") && !/^0x[0-9a-fA-F]{40}$/.test(payTo)) f("block","invalid EVM payTo");
   if (!r.allowedNetworks.some(n=>chain(n)===chain(network))) f("block", `network ${network} not allowed`);
@@ -241,7 +262,10 @@ export function guard<C extends HookableClient>(client: C, options: GuardOptions
     try {
       const today=new Date(now()).toISOString().slice(0,10);if(today>day){day=today;reserved=0n;}
       const req=ctx.selectedRequirements??{}, resource=ctx.paymentRequired?.resource?.url??req.resource??null;
-      const spent=Number(reserved)/1e6, v=evaluateLocal(req,resource,rules,spent);
+      const version = ctx.paymentRequired?.x402Version;
+      const snapshot = { ...req };
+      const priced = payableAtomic(snapshot, version);
+      const spent=Number(reserved)/1e6, v=evaluateLocal(snapshot,resource,rules,spent,version);
       if(v.decision!=="block"&&remote){
         try{
           const selected={...ctx.paymentRequired,accepts:[req]};
@@ -261,7 +285,11 @@ export function guard<C extends HookableClient>(client: C, options: GuardOptions
       if(!approved || v.amountUsd===null)return {abort:true,reason:"spendpreflight "+v.decision+": "+v.reasons.join("; ")};
       // Reserve BEFORE signing. Failed/abandoned signatures retain the reservation;
       // this is an in-process budget, not a settlement ledger.
-      reserved+=BigInt(req.amount??req.maxAmountRequired);
+      const current = payableAtomic(ctx.selectedRequirements ?? {}, ctx.paymentRequired?.x402Version);
+      if (priced.error || priced.atomic === null || current.error || current.atomic !== priced.atomic ||
+          version !== ctx.paymentRequired?.x402Version)
+        return {abort:true, reason:"spendpreflight block: payment amount changed during approval"};
+      reserved += BigInt(priced.atomic);
     }finally{release();}
   });
   return client;
@@ -319,7 +347,9 @@ export function createQuoteCheckHook(options:QuoteCheckOptions&{method?:'GET'|'H
     try{
       const r=ctx.selectedRequirements??{},network=({base:'eip155:8453',ethereum:'eip155:1',solana:'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp','base-sepolia':'eip155:84532'} as Record<string,string>)[r.network]??r.network;
       if(r.scheme!=='exact')throw Error('Unsupported quote scheme');
-      const input:QuoteCheckInput={url:ctx.paymentRequired?.resource?.url??r.resource,amount:r.amount??r.maxAmountRequired,payTo:r.payTo,asset:r.asset,network,...(options.method?{method:options.method}:{})};
+      const { atomic, error } = payableAtomic(r, ctx.paymentRequired?.x402Version);
+      if (error || atomic === null) return {abort:true, reason:"Quote Check blocked: " + error};
+      const input:QuoteCheckInput={url:ctx.paymentRequired?.resource?.url??r.resource,amount:atomic,payTo:r.payTo,asset:r.asset,network,...(options.method?{method:options.method}:{})};
       const result=await context.run(true,()=>quoteCheck(input,options));await options.onResult?.(result);
       if(result.status!=='ok')return {abort:true,reason:'Quote Check '+result.status+': review historical evidence and local spending policy before signing'};
     }catch{return {abort:true,reason:'Quote Check unknown/unavailable: no payment signature created; no automatic retry'};}
