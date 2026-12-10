@@ -50,6 +50,8 @@ jobs:
       - run: npm test
       - run: npm run typecheck
       - run: npm run build
+      - name: Grade the built package with x402-conformance before publish
+        run: sh tools/run-x402-package-checks.sh
       - name: Inspect release contents
         run: |
           npm pack --dry-run --json > pack-manifest.json

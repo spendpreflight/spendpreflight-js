@@ -1,0 +1,31 @@
+name: x402 conformance
+
+# Grades the built tarball with the public x402-conformance package.
+# Loopback only: no funded key, no merchant, no publish.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x402-conformance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Grade the built package with x402-conformance
+        run: sh tools/run-x402-package-checks.sh
