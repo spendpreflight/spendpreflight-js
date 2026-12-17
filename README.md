@@ -1,5 +1,7 @@
 # SpendPreflight
 
+[Add a spend check to your agent in 3 lines](https://docs.spendpreflight.com/spend-check/) with x402 fetch, MCP or Coinbase Wallet MCP.
+
 Call **preflight_payment before signing an x402 payment**. Get allow, hold or block, reasons and a signed decision receipt; enforce the decision within your approved wallet and budget. Preflight combines payee screening, spending rules and cached price/recipient evidence where available. ERC-8478 wallet binding remains a separate `verify_payee_binding` call.
 
 **About to pay?** Start with [Preflight](https://spendpreflight.com/tools/payee-screening/#preflight). **Selling via x402?** Start with [free Lint and monitoring](https://spendpreflight.com/tools/seller-monitoring/).
